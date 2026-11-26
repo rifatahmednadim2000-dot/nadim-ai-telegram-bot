@@ -1,0 +1,288 @@
+
+import os
+import logging
+import sqlite3
+from flask import Flask, request, jsonify
+import requests
+from openai import OpenAI
+
+logging.basicConfig(level=logging.INFO)
+app = Flask(__name__)
+
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+
+BOT_NAME = os.getenv("BOT_NAME", "Nadim AI")
+
+BOT_INSTRUCTIONS = os.getenv(
+    "BOT_INSTRUCTIONS",
+    "তুমি একজন সহায়ক AI assistant। ব্যবহারকারী বাংলায় লিখলে বাংলায়, "
+    "ইংরেজিতে লিখলে ইংরেজিতে উত্তর দেবে। উত্তর পরিষ্কার, বন্ধুত্বপূর্ণ "
+    "ও নির্ভুল রাখবে। নিশ্চিত না হলে তা স্পষ্ট করে বলবে।"
+)
+
+DB_PATH = os.getenv("DB_PATH", "bot_data.sqlite3")
+
+# Groq API Client
+client = OpenAI(
+    api_key=GROQ_API_KEY,
+    base_url="https://api.groq.com/openai/v1"
+) if GROQ_API_KEY else None
+
+TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS updates (
+            update_id INTEGER PRIMARY KEY
+        )
+    """)
+    conn.commit()
+    return conn
+
+
+def is_update_processed(update_id):
+    conn = get_db()
+    found = conn.execute(
+        "SELECT 1 FROM updates WHERE update_id = ?", (update_id,)
+    ).fetchone()
+    conn.close()
+    return found is not None
+
+
+def mark_update_processed(update_id):
+    conn = get_db()
+    conn.execute(
+        "INSERT OR IGNORE INTO updates (update_id) VALUES (?)", (update_id,)
+    )
+    conn.commit()
+    conn.close()
+
+
+def save_message(chat_id, role, content):
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO messages (chat_id, role, content) VALUES (?, ?, ?)",
+        (str(chat_id), role, content)
+    )
+    conn.execute("""
+        DELETE FROM messages
+        WHERE chat_id = ? AND id NOT IN (
+            SELECT id FROM messages WHERE chat_id = ?
+            ORDER BY id DESC LIMIT 16
+        )
+    """, (str(chat_id), str(chat_id)))
+    conn.commit()
+    conn.close()
+
+
+def get_history(chat_id):
+    conn = get_db()
+    rows = conn.execute("""
+        SELECT role, content FROM messages
+        WHERE chat_id = ? ORDER BY id DESC LIMIT 12
+    """, (str(chat_id),)).fetchall()
+    conn.close()
+    return [
+        {"role": role, "content": content}
+        for role, content in reversed(rows)
+    ]
+
+
+def clear_history(chat_id):
+    conn = get_db()
+    conn.execute(
+        "DELETE FROM messages WHERE chat_id = ?", (str(chat_id),)
+    )
+    conn.commit()
+    conn.close()
+
+
+def telegram_call(method, payload):
+    if not BOT_TOKEN:
+        logging.error("TELEGRAM_BOT_TOKEN is not configured")
+        return None
+
+    try:
+        response = requests.post(
+            f"{TELEGRAM_API}/{method}",
+            json=payload,
+            timeout=20
+        )
+        response.raise_for_status()
+        data = response.json()
+
+        if not data.get("ok"):
+            logging.error("Telegram API returned: %s", data)
+            return None
+
+        return data.get("result")
+
+    except requests.RequestException:
+        logging.exception("Telegram API request failed")
+        return None
+
+
+def send_text(chat_id, text):
+    text = (text or "দুঃখিত, এখন উত্তর দিতে পারছি না।").strip()
+
+    chunks = [
+        text[i:i + 4000]
+        for i in range(0, len(text), 4000)
+    ] or [text]
+
+    for chunk in chunks:
+        telegram_call("sendMessage", {
+            "chat_id": chat_id,
+            "text": chunk,
+            "disable_web_page_preview": True
+        })
+
+
+def make_ai_reply(chat_id):
+    if not client:
+        return "Groq AI এখনো সেটআপ করা হয়নি। অ্যাডমিনকে জানান।"
+
+    history = get_history(chat_id)
+
+    messages = [
+        {"role": "system", "content": BOT_INSTRUCTIONS}
+    ] + history
+
+    try:
+        response = client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=messages,
+            max_tokens=600,
+            temperature=0.7
+        )
+
+        answer = response.choices[0].message.content or ""
+        answer = answer.strip()
+
+        return answer or "দুঃখিত, এই মুহূর্তে উত্তর তৈরি করতে পারছি না।"
+
+    except Exception:
+        logging.exception("Groq response failed")
+        return "দুঃখিত, AI সেবায় সাময়িক সমস্যা হচ্ছে। একটু পরে আবার চেষ্টা করুন।"
+
+
+def handle_message(message):
+    chat = message.get("chat", {})
+    chat_id = chat.get("id")
+    text = (message.get("text") or "").strip()
+
+    if not chat_id or not text:
+        return
+
+    if text.startswith("/start"):
+        send_text(
+            chat_id,
+            f"আসসালামু আলাইকুম! 👋 আমি {BOT_NAME}।\n\n"
+            "আমি বাংলা ও English—দুই ভাষায় কথা বলতে পারি। "
+            "যেকোনো প্রশ্ন লিখে পাঠাও।\n\n"
+            "কমান্ড:\n/start — বট শুরু\n"
+            "/help — সাহায্য\n"
+            "/reset — আগের কথোপকথন মুছে নতুন করে শুরু"
+        )
+        return
+
+    if text.startswith("/help"):
+        send_text(
+            chat_id,
+            "আমাকে সাধারণ ভাষায় যেকোনো প্রশ্ন করতে পারো।\n"
+            "বাংলা ও English দুটোই সমর্থিত।\n\n"
+            "/reset লিখলে এই চ্যাটের সংরক্ষিত কথোপকথন মুছে যাবে।"
+        )
+        return
+
+    if text.startswith("/reset"):
+        clear_history(chat_id)
+        send_text(
+            chat_id,
+            "তোমার আগের কথোপকথনের মেমোরি মুছে দেওয়া হয়েছে। নতুন করে শুরু করি! 😊"
+        )
+        return
+
+    if text.startswith("/"):
+        send_text(chat_id, "এই কমান্ডটি চিনি না। /help লিখে সাহায্য নাও।")
+        return
+
+    telegram_call(
+        "sendChatAction",
+        {"chat_id": chat_id, "action": "typing"}
+    )
+
+    save_message(chat_id, "user", text)
+
+    answer = make_ai_reply(chat_id)
+
+    send_text(chat_id, answer)
+    save_message(chat_id, "assistant", answer)
+
+
+@app.get("/")
+def home():
+    return jsonify({
+        "status": "online",
+        "bot": BOT_NAME,
+        "service": "Telegram Groq AI Bot"
+    })
+
+
+@app.get("/health")
+def health():
+    return jsonify({"ok": True}), 200
+
+
+@app.post("/webhook")
+def webhook():
+    if WEBHOOK_SECRET:
+        received = request.headers.get(
+            "X-Telegram-Bot-Api-Secret-Token", ""
+        )
+        if received != WEBHOOK_SECRET:
+            return "Forbidden", 403
+
+    update = request.get_json(silent=True) or {}
+    update_id = update.get("update_id")
+
+    if update_id is not None and is_update_processed(update_id):
+        return "OK", 200
+
+    try:
+        message = update.get("message") or update.get("edited_message")
+
+        if message:
+            handle_message(message)
+
+        if update_id is not None:
+            mark_update_processed(update_id)
+
+    except Exception:
+        logging.exception("Could not process Telegram update")
+
+        if update_id is not None:
+            mark_update_processed(update_id)
+
+    return "OK", 200
+
+
+if __name__ == "__main__":
+    app.run(
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "10000"))
+    )
